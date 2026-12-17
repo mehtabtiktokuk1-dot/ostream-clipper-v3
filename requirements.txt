@@ -1,0 +1,15 @@
+# Core (needed for everything)
+numpy
+opencv-python-headless<5
+requests
+
+# Download + live recording
+yt-dlp[default]
+streamlink
+chat-downloader
+
+# Speech (captions, hooks, transcript mining). Also installs onnxruntime, which the optional audio-event model reuses.
+faster-whisper
+
+# Only for Python < 3.11 (clipper.toml support)
+tomli; python_version < "3.11"
