@@ -79,7 +79,7 @@ class Config:
     hook_language: str = opt("en", "language of the hook text / titles ('same' = speech language)")
 
     # ---- layout / reframing
-    layout: str = opt("auto", "auto | split | pip | fill | blur | talk | duo | letterbox", LAYOUTS)
+    layout: str = opt("auto", "auto | split | pip | fill | blur | talk | duo | letterbox; podcast/IRL auto adapts per shot", LAYOUTS)
     facecam: str = opt("auto", "auto-detect the webcam, force its corner, or none",
                        ["auto", "none", "top-left", "top-right", "bottom-left", "bottom-right"])
     cam_size: float = opt(25.0, "forced corner: webcam width as % of the screen")

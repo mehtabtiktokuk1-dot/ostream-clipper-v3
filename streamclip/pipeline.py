@@ -227,6 +227,11 @@ class Engine:
         cfg = self.cfg
         if cfg.facecam == "none":
             return None
+        # Podcast and IRL use full-frame speaker switching by default. Treating a
+        # normal camera shot as a game-style webcam overlay would cause bad splits.
+        # Users can still force a webcam with facecam=corner or cam_rect.
+        if cfg.niche in ("podcast", "irl") and cfg.facecam == "auto" and not cfg.cam_rect:
+            return None
         k = key or src.label
         if k in self.cam_state:
             return self.cam_state[k]

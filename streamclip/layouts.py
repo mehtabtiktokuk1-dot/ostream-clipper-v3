@@ -61,6 +61,7 @@ class Plan:
     notes: list = field(default_factory=list)
     cam: dict = None
     info: dict = field(default_factory=dict)
+    adaptive: dict = None                         # optional per-source-frame solo / duo / wide layout plan
 
     def layout_info(self):
         """Hints for the caption renderer, expressed in its 1080x1920 coordinate system."""
@@ -184,6 +185,10 @@ def decide_layout(ctx: Ctx, cam_vis, other_tracks):
     if ctx.cam and not ctx.cam.get("auto", True):
         has_cam = True                                           # manual rectangle: always trust the user
     tracks = main_tracks(other_tracks, ctx.va.n, ctx.sw)
+    # In gameplay, a face inside the game world is not a talking-head subject. Only
+    # a separately detected webcam should trigger the facecam/gameplay split.
+    if want == "auto" and ctx.cfg.niche == "gaming":
+        return ("split", "facecam found") if has_cam else ("fill", "gaming: keep gameplay as the main subject")
     overlap2 = False
     if len(tracks) >= 2:
         a, b = tracks[0], tracks[1]
@@ -294,9 +299,22 @@ def plan_layout(ctx: Ctx) -> Plan:
     cam_dets, other_dets = split_faces(ctx)
     cam_vis = cam_visibility(ctx)
     other_tracks = build_tracks(other_dets, min_obs=3)
+
+    # Podcast and IRL footage is commonly edited from a changing set of camera shots.
+    # Select a layout per frame instead of locking the whole clip to its opening shot.
+    if cfg.niche in ("podcast", "irl") and cfg.layout in ("auto", "talk", "duo") and not ctx.cam:
+        plan = _plan_adaptive_talk(ctx, other_tracks)
+        plan.notes = list(plan.notes)
+        plan.info = {"layout": plan.layout, "reason": "per-frame speaker-aware framing",
+                     "cam_visible": round(cam_vis, 2), "faces_tracked": len(other_tracks),
+                     "panels": [p.name for p in plan.panels],
+                     "adaptive_modes": {"wide": int(np.sum(plan.adaptive["mode"] == 0)),
+                                        "solo": int(np.sum(plan.adaptive["mode"] == 1)),
+                                        "duo": int(np.sum(plan.adaptive["mode"] == 2))}}
+        return plan
+
     layout, why = decide_layout(ctx, cam_vis, other_tracks)
     notes = [f"layout={layout} ({why})"]
-    cam_ok = bool(ctx.cam) and layout in ("split", "pip")
     cam_px = _rect_px(ctx.cam["rect"], ctx.sw, ctx.sh) if ctx.cam else None
     excl = [tuple(ctx.cam["rect"])] if ctx.cam else []
     plan = Plan(layout, W, H, ctx.fps, n, [], cam=ctx.cam)
@@ -316,6 +334,196 @@ def plan_layout(ctx: Ctx) -> Plan:
     plan.notes = notes
     plan.info = {"layout": plan.layout, "reason": why, "cam_visible": round(cam_vis, 2),
                  "faces_tracked": len(other_tracks), "panels": [p.name for p in plan.panels]}
+    return plan
+
+
+def _stable_face_modes(raw, min_run=2):
+    """Suppress one-sample face-count flicker without delaying sustained layout changes."""
+    a = np.asarray(raw, dtype=np.int8).copy()
+    if len(a) < 2:
+        return a
+    i = 0
+    while i < len(a):
+        j = i + 1
+        while j < len(a) and a[j] == a[i]:
+            j += 1
+        if j - i < min_run:
+            left = a[i - 1] if i else None
+            right = a[j] if j < len(a) else None
+            replacement = left if left is not None and (right is None or left == right) else right
+            if replacement is not None:
+                a[i:j] = replacement
+        i = j
+    return a
+
+
+def _adaptive_ids(ctx, tracks):
+    """Build stable per-analysis-sample face presence and a solo-speaker identity series."""
+    va = ctx.va
+    # Keep shorter camera appearances: a guest may be visible for only a small part of a clip.
+    tracks = [t for t in tracks if t.n >= 2 and float(np.median([f.w for _, f in t.obs])) >= 0.025 * ctx.sw]
+    tracks.sort(key=lambda t: -(t.n * float(np.median([f.w * f.h for _, f in t.obs]))))
+    tracks = tracks[:8]                         # bound planning cost on busy multi-person scenes
+    if not tracks:
+        return [], np.zeros(va.n, np.int8), np.full(va.n, -1, np.int32), [[] for _ in range(va.n)]
+
+    present = [[] for _ in range(va.n)]
+    face_at_sample = [{} for _ in range(va.n)]
+    for tr in tracks:
+        for i, face in tr.obs:
+            if 0 <= i < va.n and tr.id not in face_at_sample[i]:
+                present[i].append(tr.id)
+                face_at_sample[i][tr.id] = face
+    # Order more-than-two detections by their actual size in this sample, then by id.
+    for i in range(va.n):
+        present[i].sort(key=lambda tid: (-(face_at_sample[i][tid].w * face_at_sample[i][tid].h), tid))
+
+    raw = np.array([2 if len(v) >= 2 else (1 if len(v) == 1 else 0) for v in present], dtype=np.int8)
+    modes = _stable_face_modes(raw, min_run=2)
+
+    acts = {t.id: mouth_activity(t, va.n) for t in tracks}
+    speech = ctx.speech if ctx.speech is not None and len(ctx.speech) == va.n else np.ones(va.n)
+    active = pick_speaker(tracks, acts, speech, va.fps)
+    solo = np.full(va.n, -1, dtype=np.int32)
+    last_id, last_seen = -1, -10 ** 6
+    for i in range(va.n):
+        ids = present[i]
+        if modes[i] == 1:
+            if len(ids) == 1:
+                chosen = ids[0]
+            elif len(ids) > 1:
+                chosen = active[i] if active[i] in ids else ids[0]
+            else:
+                chosen = last_id if i - last_seen <= max(2, int(0.65 * va.fps)) else -1
+            if chosen >= 0:
+                last_id, last_seen = int(chosen), i
+            solo[i] = chosen
+        elif modes[i] == 2 and len(ids) == 1:
+            # A short detector dropout may be held during a duo shot, but does not
+            # turn the second panel into an empty crop for a prolonged interval.
+            solo[i] = ids[0]
+    return tracks, modes, solo, present
+
+
+def _adaptive_duo_pair(ctx, tracks):
+    """Choose the pair that is most often genuinely visible together."""
+    if len(tracks) < 2:
+        return None
+    present = [set() for _ in range(ctx.va.n)]
+    for tr in tracks:
+        for i, _ in tr.obs:
+            if 0 <= i < len(present):
+                present[i].add(tr.id)
+    best, best_score = None, -1.0
+    for i, a in enumerate(tracks):
+        for b in tracks[i + 1:]:
+            together = sum(a.id in row and b.id in row for row in present)
+            if together <= 0:
+                continue
+            pa = a.n / max(1, ctx.va.n)
+            pb = b.n / max(1, ctx.va.n)
+            score = together + 0.15 * min(a.n, b.n) + 0.05 * (pa + pb) * ctx.va.n
+            if score > best_score:
+                best, best_score = (a.id, b.id), score
+    if best is None:
+        return None
+    lookup = {t.id: t for t in tracks}
+    # Consistent left-to-right order: left person on top, right person below.
+    return tuple(sorted(best, key=lambda tid: float(np.median([f.cx for _, f in lookup[tid].obs]))))
+
+
+def _plan_adaptive_talk(ctx, all_tracks):
+    """Per-frame podcast / IRL framing: one face fills the canvas; two faces stack vertically."""
+    cfg, W, H, n = ctx.cfg, ctx.W, ctx.H, ctx.n
+    tracks, modes_sample, solo_sample, present_sample = _adaptive_ids(ctx, all_tracks)
+    lookup = {t.id: t for t in tracks}
+    pair = _adaptive_duo_pair(ctx, tracks)
+
+    # Paths are planned at output/source fps, while detection runs at a cheaper 6 fps.
+    sample_ix = np.clip(np.rint(np.arange(n) / max(1e-6, ctx.fps) * ctx.va.fps).astype(int),
+                         0, max(0, ctx.va.n - 1))
+    mode = modes_sample[sample_ix] if ctx.va.n else np.zeros(n, np.int8)
+    solo_id = solo_sample[sample_ix] if ctx.va.n else np.full(n, -1, np.int32)
+
+    # Create a safe no-face fallback using motion-aware framing rather than a stale face crop.
+    wide_cx, wide_cy, wide_cw, _ = _game_window(ctx, W, H, "smart", [])
+    wide = Panel("wide", (0, 0, W, H), wide_cx, wide_cy, wide_cw, 1.0)
+
+    solo_panels = {}
+    for tid, tr in lookup.items():
+        cx, cy, cw, bounds = _face_target_window(ctx, tr, W, H, face_frac=0.32, eye_y=0.38, min_zoom=0.55)
+        solo_panels[tid] = Panel(f"solo_{tid}", (0, 0, W, H), cx, cy, cw, 1.0, bounds=bounds)
+
+    duo_panels = {}
+    if pair is not None:
+        seam = even(0.07 * H)
+        ph = even((H - seam) // 2)
+        dst_y = (0, ph + seam)
+        for j, tid in enumerate(pair):
+            tr = lookup[tid]
+            cx, cy, cw, bounds = _face_target_window(ctx, tr, W, ph, face_frac=0.29, eye_y=0.39,
+                                                      min_zoom=0.50)
+            duo_panels[tid] = Panel(f"duo_{tid}", (0, dst_y[j], W, ph), cx, cy, cw, 0.55, bounds=bounds)
+
+    # A two-person mode is valid only when the selected pair are both actually present.
+    if pair is None:
+        # There may still be two visible people, but no stable pair can be held
+        # across the clip; focus the active speaker instead of dropping to wide.
+        mode[mode == 2] = 1
+    else:
+        pair_ids = set(pair)
+        pair_present = np.array([pair_ids.issubset(set(ids)) for ids in present_sample], dtype=bool)
+        mode[mode == 2] = np.where(pair_present[sample_ix[mode == 2]], 2, 1)
+
+    # If a duo sample was downgraded to solo (e.g. a third-person cutaway), pick
+    # the visible/active face. Brief detector dropouts hold the previous target.
+    active_sample = _speaker_series(ctx, tracks) if tracks else [-1] * ctx.va.n
+    last_id, last_seen = -1, -10 ** 6
+    for i in range(len(solo_id)):
+        if mode[i] == 1:
+            if solo_id[i] < 0:
+                ids = present_sample[int(sample_ix[i])] if ctx.va.n else []
+                spk = active_sample[int(sample_ix[i])] if ctx.va.n else -1
+                chosen = spk if spk in ids else (ids[0] if ids else -1)
+                if chosen >= 0:
+                    solo_id[i] = int(chosen)
+                elif i - last_seen <= max(2, int(0.65 * ctx.fps)) and last_id in solo_panels:
+                    solo_id[i] = last_id
+                else:
+                    mode[i] = 0
+            if mode[i] == 1 and solo_id[i] >= 0:
+                last_id, last_seen = int(solo_id[i]), i
+        elif mode[i] == 2:
+            last_id, last_seen = -1, -10 ** 6
+
+    # Camera-switch cross-dissolves: blend old/new crop windows over ~0.18 s.
+    transition_from = np.full(n, -1, dtype=np.int32)
+    transition_alpha = np.ones(n, dtype=np.float32)
+    fade_frames = max(2, int(round(0.18 * ctx.fps)))
+    prev = -1
+    for i in range(n):
+        cur = int(solo_id[i]) if mode[i] == 1 else -1
+        if cur >= 0 and prev >= 0 and cur != prev:
+            end = min(n, i + fade_frames)
+            for j in range(i, end):
+                transition_from[j] = prev
+                transition_alpha[j] = min(1.0, (j - i + 1) / max(1, end - i))
+        if cur >= 0:
+            prev = cur
+        elif mode[i] == 2:
+            prev = -1
+
+    panels = [wide, *solo_panels.values(), *duo_panels.values()]
+    plan = Plan("adaptive", W, H, ctx.fps, n, panels, bg="dark")
+    plan.adaptive = {"mode": mode.astype(np.int8), "solo_id": solo_id.astype(np.int32),
+                     "solo_panels": solo_panels, "duo_panels": duo_panels, "duo_ids": pair,
+                     "wide": wide, "transition_from": transition_from,
+                     "transition_alpha": transition_alpha}
+    plan.caption_y = 0.50 * H
+    plan.hook_y = 0.12 * H
+    plan.notes = ["adaptive podcast/IRL camera: solo full-screen, duo stacked, motion-smoothed face follow",
+                  f"tracked {len(tracks)} face tracks; duo pair {pair if pair else 'not available'}",
+                  f"camera-switch cross-dissolve {fade_frames / max(1.0, ctx.fps):.2f}s"]
     return plan
 
 
@@ -641,6 +849,61 @@ class Compositor:
         p = patch[Y0 - y:Y1 - y, X0 - x:X1 - x].astype(np.float32)
         canvas[Y0:Y1, X0:X1] = (p * a + roi * (1 - a)).astype(np.uint8)
 
+    def _adaptive_patch(self, frame, panel, si, zoom, sdx, sdy):
+        """Render one adaptive crop window at its panel destination size."""
+        p = panel
+        x, y, w, h = p.dst
+        zw = p.zoomable
+        z = 1.0 + (zoom - 1.0) * zw
+        cw = float(p.cw[si]) / z
+        b = p.bounds or (0, 0, self.sw, self.sh)
+        cw = min(cw, b[2] - b[0], (b[3] - b[1]) * w / h)
+        ch = cw * h / w
+        cx = float(p.cx[si]) + sdx * zw * cw / w
+        cy = float(p.cy[si]) + sdy * zw * cw / w
+        cx = min(max(cx, b[0] + cw / 2), b[2] - cw / 2)
+        cy = min(max(cy, b[1] + ch / 2), b[3] - ch / 2)
+        src = frame
+        if p.hide is not None:
+            rx0, ry0, rx1, ry1 = p.hide
+            if cx + cw / 2 > rx0 and cx - cw / 2 < rx1 and cy + ch / 2 > ry0 and cy - ch / 2 < ry1:
+                src = hide_rect(frame, p.hide)
+        return warp_window(src, cx, cy, cw, w, h)
+
+    def _compose_adaptive(self, frame, si, zoom, sdx, sdy):
+        import cv2
+        a = self.plan.adaptive
+        W, H = self.plan.W, self.plan.H
+        canvas = self.dark.copy()
+        mode = int(a["mode"][si])
+        if mode == 2 and a["duo_panels"]:
+            for tid in a["duo_ids"]:
+                panel = a["duo_panels"].get(tid)
+                if panel is None:
+                    continue
+                x, y, w, h = panel.dst
+                patch = self._adaptive_patch(frame, panel, si, zoom, sdx, sdy)
+                canvas[y:y + h, x:x + w] = patch
+            return canvas
+
+        if mode == 1:
+            tid = int(a["solo_id"][si])
+            panel = a["solo_panels"].get(tid)
+            if panel is not None:
+                new_patch = self._adaptive_patch(frame, panel, si, zoom, sdx, sdy)
+                old_id = int(a["transition_from"][si])
+                alpha = float(a["transition_alpha"][si])
+                old_panel = a["solo_panels"].get(old_id)
+                if old_panel is not None and alpha < 0.999:
+                    old_patch = self._adaptive_patch(frame, old_panel, si, zoom, sdx, sdy)
+                    new_patch = cv2.addWeighted(old_patch, 1.0 - alpha, new_patch, alpha, 0.0)
+                canvas[:, :] = new_patch
+                return canvas
+
+        wide = a["wide"]
+        canvas[:, :] = self._adaptive_patch(frame, wide, si, zoom, sdx, sdy)
+        return canvas
+
     def compose(self, frame, src_i, out_i):
         import cv2
         plan = self.plan
@@ -650,6 +913,8 @@ class Compositor:
         zoom = float(self.zoom[oi])
         sdx = float(self.sdx[min(oi, len(self.sdx) - 1)])
         sdy = float(self.sdy[min(oi, len(self.sdy) - 1)])
+        if plan.adaptive is not None:
+            return self._compose_adaptive(frame, si, zoom, sdx, sdy)
         canvas = self._bg(frame) if plan.bg == "blur" else self.dark.copy()
         hidden = None
         for i, p in enumerate(plan.panels):

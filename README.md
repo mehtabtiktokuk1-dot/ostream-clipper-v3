@@ -28,6 +28,11 @@ image. It runs on GitHub Actions (phone friendly) or on your own computer.
 - Webcam is found automatically from the picture (edges + face), refined to the exact box and painted out of the gameplay
   panel so it is not shown twice. Force a corner with `facecam`, or give an exact box with `cam_rect`.
 - Virtual camera with dead zones, smoothing and limited pan speed (no jitter), sub-pixel scaling, content-aware zoom.
+- **Podcast / IRL adaptive framing:** one visible person is cropped full-screen and kept near centre; two simultaneous faces
+  become stacked top/bottom panels. When a solo camera shot switches to another tracked person, the crop uses a short
+  cross-dissolve; face movement is followed with smoothed camera motion. Brief detection dropouts are stabilised.
+- **Gaming:** an actual webcam face triggers the facecam/gameplay split; the lower gameplay panel follows the main motion
+  area. Faces inside the game itself do not hijack the crop when no webcam is detected.
 - Captions and hook sit inside the safe zones of TikTok / Reels / Shorts (not under the app buttons).
 
 **Editing**
@@ -125,6 +130,9 @@ style → `clipper.toml` → workflow/env (`IN_*`) → command line → *extra* 
 - **No captions.** The speech model could not be downloaded or loaded; the log says `whisper … unavailable`. Clips are still
   made without captions. Re-run, or try `whisper_model=tiny`.
 - **Wrong moments for a podcast / talk stream.** Use `niche=podcast` (or `deep=on`) and an AI key; use `prompt` to steer.
+- **Podcast/IRL crops are not following a speaker.** Check `track=true` (the default); adaptive solo/duo framing runs
+  in `layout=auto`, `talk` or `duo`. The default podcast/IRL path ignores automatic game-style facecam detection; for an
+  intentional webcam overlay, set `facecam=bottom-right` or provide `cam_rect=...`.
 - **Too slow.** `quality=fast`, `whisper_model=tiny`, fewer clips, shorter `clip_len`, or `style=minimal`.
 - **A clip starts or ends oddly.** `snap=false` turns pause-snapping off; `length_mode=fixed` forces exact lengths; or
   re-run just that clip with `--mode rerender --pick N` after editing its `start`/`end` in `moments.json`.
@@ -132,10 +140,10 @@ style → `clipper.toml` → workflow/env (`IN_*`) → command line → *extra* 
 
 ## What was verified, and what was not
 
-Verified in a sandbox with generated footage (90 unit tests + 4 end-to-end tests + `--mode selftest` 16/16): hype
-detection and ranking, facecam detection (IoU 0.98 against the known box), every layout and the compositor, captions
-(libass renders all six styles), loudness (−13.7 LUFS for a −14 target), colour accuracy, VOD / exact / analyze / rerender
-and the live-segment logic with a simulated recorder.
+Current build verification: 97 non-slow tests pass, including adaptive podcast/IRL solo/duo framing, subject-switch
+transitions, gameplay face handling, camera tracking, layouts and single-file bundle unpacking. This build's four
+end-to-end render tests were not completed in the current execution environment, so full real-media render behaviour
+should still be checked with `mode=preview` and a short VOD before a long batch run.
 
 **Not possible to run in that sandbox, so they have not been exercised for real:** downloading speech and audio-event models,
 the AI providers, yt-dlp / streamlink / chat-downloader against real sites, a real live recording, GPU encoders.
