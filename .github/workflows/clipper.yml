@@ -76,13 +76,13 @@ on:
         required: false
         default: ""
       language:
-        description: "Speech language: ur = Urdu, hi = Hindi, en = English, ar, es ... Set it if you know it - auto can guess wrong on game sound"
+        description: "Speech language code (auto, en, ur, hi, ar, es, ...)"
         default: auto
       whisper_model:
-        description: "Speech model. English: small is fine. Urdu / Hindi / Arabic: medium or large-v3-turbo (tiny/base give wrong words). distil-large-v3 = English only"
+        description: "Speech model: tiny (fast) | base | small | medium (more accurate, slower)"
         type: choice
-        default: small
-        options: [small, medium, large-v3-turbo, large-v3, base, tiny, distil-large-v3]
+        default: base
+        options: [tiny, base, small, medium, distil-large-v3, large-v3-turbo]
       quality:
         description: "Encoding: auto | fast | high | max (slowest, biggest files)"
         type: choice
